@@ -12,12 +12,15 @@ from datetime import datetime
 from typing import Any, List, Optional
 
 import feedparser
+import requests
 
 from core.artifacts.paper import PaperArtifact
 from core.capture_event_store import CaptureEventStore
 from core.capture_lifecycle import CaptureLifecycleService
-from core.ccf_dualwrite import dual_write_requested
+from core.ccf_metadata import metadata_enabled
 from core.config import Config, config as runtime_config
+from core.collection_result import CollectionCoverage, collection_limit
+from core.collection_fairness import FairCollectionBudget
 from core.connector_capture import ConnectorCaptureQueue, write_connector_raw_json
 from core.metadata_db import MetadataDB, get_metadata_db
 from core.path_layout import PathLayout, build_path_layout
@@ -71,10 +74,25 @@ class ArXivCollector:
         """
         discovered = []
         self.last_errors = []
+        self.coverage = CollectionCoverage(self.config)
+        max_results = min(max_results, int(collection_limit(self.config, "max_items")))
+        budget = FairCollectionBudget(self.config, self.db, "arxiv", [f"arxiv:topic:{t}" for t in topics], max_items=max_results)
         run_id = datetime.now().isoformat()
 
         with self.capture_queue.lifecycle() as lifecycle:
-            for topic in topics:
+            for source_key in budget.sources:
+                topic = source_key.removeprefix("arxiv:topic:")
+                summary = self.coverage.source(source_key)
+                cursor = self.coverage.cursor(source_key)
+                if cursor.get("completed"):
+                    continue
+                start_offset = int(cursor.get("offset", 0))
+                if start_offset < 0:
+                    raise ValueError("Invalid arXiv cursor offset")
+                remaining = budget.remaining(source_key)
+                if remaining <= 0:
+                    self.coverage.limited(source_key)
+                    continue
                 logger.info(f"Searching ArXiv for topic: {topic}")
 
                 # Construct query
@@ -82,16 +100,27 @@ class ArXivCollector:
                 query = f'all:"{topic}"'
                 params = {
                     "search_query": query,
-                    "start": 0,
-                    "max_results": max_results,
+                    "start": start_offset,
+                    "max_results": remaining,
                     "sortBy": "submittedDate",
                     "sortOrder": "descending"
                 }
 
                 url = self.BASE_API_URL + urllib.parse.urlencode(params)
-                feed = feedparser.parse(url)
-
-                for entry in feed.entries:
+                source_key = f"arxiv:topic:{topic}"
+                summary = self.coverage.source(source_key)
+                feed = self._read_feed(url, source_key)
+                if feed is None:
+                    continue
+                if len(feed.entries) >= remaining:
+                    self.coverage.limited(source_key, {"offset": start_offset + remaining})
+                errors_before_feed = len(self.last_errors)
+                errors_before_window = len(summary["errors"])
+                for entry in feed.entries[:remaining]:
+                    summary["observed_count"] += 1
+                    if not self.coverage.in_window(source_key, getattr(entry, "published", None) or getattr(entry, "updated", None)):
+                        continue
+                    errors_before = len(self.last_errors)
                     paper = self._queue_paper_from_entry_safely(
                         entry,
                         source="arxiv",
@@ -101,10 +130,16 @@ class ArXivCollector:
                     )
                     if paper:
                         discovered.append(paper)
+                        summary["queued_count"] += 1
+                    if len(self.last_errors) > errors_before:
+                        self.coverage.fail(source_key, "artifact_queue_failed", partial=True)
+                if len(self.last_errors) > errors_before_feed or len(summary["errors"]) > errors_before_window:
+                    summary["cursor"] = {"offset": start_offset}
         self.last_summary = {
             "discovered_count": len(discovered),
             "error_count": len(self.last_errors),
             "errors": list(self.last_errors),
+            **self.coverage.receipt(),
         }
         return discovered
 
@@ -117,22 +152,43 @@ class ArXivCollector:
         """Scan arXiv category feeds and queue newly discovered papers."""
         discovered = []
         self.last_errors = []
-        feed_limit = min(max_results, 2000)
+        self.coverage = CollectionCoverage(self.config)
+        feed_limit = min(max_results, int(collection_limit(self.config, "max_items")))
+        budget = FairCollectionBudget(self.config, self.db, "arxiv", [f"arxiv:category:{c.strip()}" for c in categories if c.strip()], max_items=feed_limit)
         base_url = self.BASE_RSS_URL if feed_format == "rss" else self.BASE_ATOM_URL
 
         run_id = datetime.now().isoformat()
 
         with self.capture_queue.lifecycle() as lifecycle:
-            for raw_category in categories:
-                category = raw_category.strip()
-                if not category:
+            for source_key in budget.sources:
+                category = source_key.removeprefix("arxiv:category:")
+                summary = self.coverage.source(source_key)
+                cursor = self.coverage.cursor(source_key)
+                if cursor.get("completed"):
                     continue
-
+                start_offset = int(cursor.get("offset", 0))
+                if start_offset < 0:
+                    raise ValueError("Invalid arXiv cursor offset")
+                remaining = budget.remaining(source_key)
+                if remaining <= 0:
+                    self.coverage.limited(source_key)
+                    continue
                 logger.info(f"Scanning arXiv {feed_format.upper()} feed for category: {category}")
                 encoded_category = urllib.parse.quote(category, safe=".+")
-                feed = feedparser.parse(f"{base_url}{encoded_category}")
-
-                for entry in feed.entries[:feed_limit]:
+                source_key = f"arxiv:category:{category}"
+                summary = self.coverage.source(source_key)
+                feed = self._read_feed(f"{base_url}{encoded_category}", source_key)
+                if feed is None:
+                    continue
+                if len(feed.entries) > start_offset + remaining:
+                    self.coverage.limited(source_key, {"offset": start_offset + remaining})
+                errors_before_feed = len(self.last_errors)
+                errors_before_window = len(summary["errors"])
+                for entry in feed.entries[start_offset:start_offset + remaining]:
+                    summary["observed_count"] += 1
+                    if not self.coverage.in_window(source_key, getattr(entry, "published", None) or getattr(entry, "updated", None)):
+                        continue
+                    errors_before = len(self.last_errors)
                     paper = self._queue_paper_from_entry_safely(
                         entry,
                         source="arxiv_rss",
@@ -146,13 +202,36 @@ class ArXivCollector:
                     )
                     if paper:
                         discovered.append(paper)
+                        summary["queued_count"] += 1
+                    if len(self.last_errors) > errors_before:
+                        self.coverage.fail(source_key, "artifact_queue_failed", partial=True)
+                if len(self.last_errors) > errors_before_feed or len(summary["errors"]) > errors_before_window:
+                    summary["cursor"] = {"offset": start_offset}
 
         self.last_summary = {
             "discovered_count": len(discovered),
             "error_count": len(self.last_errors),
             "errors": list(self.last_errors),
+            **self.coverage.receipt(),
         }
         return discovered
+
+    def _read_feed(self, url, source_key):
+        try:
+            if self.config.get("managed.window_start"):
+                with requests.Session() as session:
+                    session.trust_env = False
+                    response = session.get(url, timeout=collection_limit(self.config, "request_timeout_seconds"))
+                    response.raise_for_status()
+                    feed = feedparser.parse(response.content)
+            else:
+                feed = feedparser.parse(url)
+            if getattr(feed, "bozo", False) or getattr(feed, "status", 200) >= 400:
+                raise ValueError("invalid_feed")
+            return feed
+        except Exception as exc:
+            self.coverage.fail(source_key, type(exc).__name__)
+            return None
 
     def _queue_paper_from_entry_safely(
         self,
@@ -177,13 +256,13 @@ class ArXivCollector:
                 "source": source,
                 "artifact_id": artifact_id,
                 "error_type": exc.__class__.__name__,
-                "error": str(exc),
+                "error": exc.__class__.__name__,
             }
             self.last_errors.append(error)
             logger.warning(
                 "Skipping arXiv entry %s after queue failure: %s",
                 artifact_id or "<unknown>",
-                exc,
+                exc.__class__.__name__,
             )
             return None
 
@@ -199,8 +278,7 @@ class ArXivCollector:
         """Convert a feed entry to a queued paper artifact."""
         artifact_id = self._extract_artifact_id(entry)
         if not artifact_id:
-            logger.warning("Skipping arXiv entry without a recognizable paper id")
-            return None
+            raise ValueError("arxiv_entry_missing_id")
 
         if self.db.get_ingestion_entry(artifact_id):
             return None
@@ -226,7 +304,7 @@ class ArXivCollector:
         raw_path = None
         if (
             lifecycle.capture_event_store is not None
-            or dual_write_requested(self.config)
+            or metadata_enabled(self.config)
         ):
             raw_path = write_connector_raw_json(
                 self.layout,
