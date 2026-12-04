@@ -4169,6 +4169,9 @@ Examples:
         help="Emit the queue plan as JSON (requires --plan)",
     )
 
+    from core.conversations.cli import register_chat_subparser, run_chat_cli
+    register_chat_subparser(subparsers)
+
     args = parser.parse_args()
 
     if args.command == "ccf":
@@ -4194,6 +4197,7 @@ Examples:
 
     validation_exempt = {
         "artifacts",
+        "chat",
         "capture",
         "connectors",
         "legacy-artifacts",
@@ -4212,6 +4216,7 @@ Examples:
         offline_safe = {
             "stats",
             "artifacts",
+            "chat",
             "capture",
             "ingest",
             "memory",
@@ -4251,6 +4256,7 @@ Examples:
 
     scaffold_exempt = {
         "artifacts",
+        "chat",
         "capture",
         "connectors",
         "legacy-artifacts",
@@ -4334,6 +4340,8 @@ Examples:
             cmd_legacy_artifacts(args)
         elif args.command == "ingest-queue":
             asyncio.run(cmd_ingest_queue(args))
+        elif args.command == "chat":
+            sys.exit(run_chat_cli(args, runtime_config=config))
     except KeyboardInterrupt:
         print("\n❌ Interrupted by user", file=diagnostic_stream)
         sys.exit(1)

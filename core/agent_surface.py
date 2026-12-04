@@ -1058,6 +1058,86 @@ class AgentSurfaceService:
                 )
 
 
+    def _conversation_store(self, *, read_only: bool = True):
+        from .conversations.store import ConversationStore
+
+        return ConversationStore(
+            self.config,
+            db_path=self.db.db_path,
+            layout=self.layout,
+            read_only=read_only,
+        )
+
+    def search_conversations(
+        self,
+        query: str = "*",
+        *,
+        source_apps: list[str] | tuple[str, ...] | None = None,
+        source_category: str | None = None,
+        workspace: str | None = None,
+        role: str | None = None,
+        curation_statuses: list[str] | tuple[str, ...] | None = None,
+        include_ignored: bool = False,
+        include_low_signal: bool = False,
+        include_quarantined: bool = False,
+        model: str | None = None,
+        file_touched: str | None = None,
+        time_after: str | None = None,
+        time_before: str | None = None,
+        limit: int = 20,
+        fields_mode: str = "summary",
+    ) -> dict[str, Any]:
+        """Search imported web chats and local agent harness sessions."""
+        store = self._conversation_store(read_only=True)
+        return store.search(
+            query,
+            source_apps=source_apps or (),
+            source_category=source_category,
+            workspace=workspace,
+            role=role,
+            curation_statuses=curation_statuses or (),
+            include_ignored=include_ignored,
+            include_low_signal=include_low_signal,
+            include_quarantined=include_quarantined,
+            model=model,
+            file_touched=file_touched,
+            time_after=time_after,
+            time_before=time_before,
+            limit=limit,
+            fields_mode=fields_mode,
+        )
+
+    def expand_conversation(
+        self,
+        conversation_id: str,
+        *,
+        turn_index: int = 0,
+        context_turns: int = 3,
+    ) -> dict[str, Any]:
+        """Expand turns around a target turn_index in a conversation."""
+        store = self._conversation_store(read_only=True)
+        try:
+            return store.expand_conversation(
+                conversation_id,
+                turn_index=turn_index,
+                context_turns=context_turns,
+            )
+        except KeyError as exc:
+            raise AgentSurfaceError(str(exc)) from exc
+
+    def conversation_context(
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Return parent/subagent lineage and workspace session cluster."""
+        store = self._conversation_store(read_only=True)
+        try:
+            return store.find_related_context(conversation_id, limit=limit)
+        except KeyError as exc:
+            raise AgentSurfaceError(str(exc)) from exc
+
 def _serialize_connector_run(
     record: Any,
     *,

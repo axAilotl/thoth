@@ -1002,6 +1002,41 @@
                 </details>
 
                 <details class="settings-group" name="source-settings">
+                <summary>Chats &amp; Agent Sessions (ChatGPT, Claude, Local Harnesses)</summary>
+                <div class="settings-section-body">
+                    <div class="form-group">
+                        <label>Import Web Chat Export <span class="hint">Local path(s) to ChatGPT <code>.zip</code>, Claude <code>CLOD_manifest-*.json</code>, <code>conversations-000.zip</code>, or export directory (one per line). Stored compressed in <code>raw/chat_archive/</code> outside Obsidian.</span></label>
+                        <textarea id="chat-import-paths" rows="2" placeholder="/home/vega/Downloads/CLOD_manifest-....json&#10;/mnt/shared/mega/Downloads/Compressed/chatgpt-export.zip"></textarea>
+                    </div>
+                    <div class="form-group">
+                        <label>Web Export Provider</label>
+                        <select id="chat-import-provider">
+                            <option value="auto">Auto-detect (ChatGPT or Anthropic Claude)</option>
+                            <option value="claude_web">Anthropic Claude Web</option>
+                            <option value="chatgpt">OpenAI ChatGPT</option>
+                        </select>
+                    </div>
+                    <div class="btn-group" style="margin-top: 0;">
+                        <button class="btn btn-primary btn-small" type="button" onclick="importChatExport()">Import Web Export</button>
+                        <button class="btn btn-secondary btn-small" type="button" onclick="scanAgentHarnesses()">Scan Local Agent Harnesses</button>
+                        <button class="btn btn-secondary btn-small" type="button" onclick="loadChatStats()">Refresh Chat Stats</button>
+                    </div>
+                    <div class="form-group" style="margin-top: 12px;">
+                        <label>Repository &amp; Compression Summary</label>
+                        <textarea id="chat-repo-stats" rows="4" readonly placeholder="Click Refresh Chat Stats to inspect indexed conversations..."></textarea>
+                    </div>
+                    <div class="form-group">
+                        <label>Search &amp; Curate Conversations <span class="hint">Search across ChatGPT, Claude, and local coding agents; star, ignore rage/garbage chats, or promote gold threads to Obsidian.</span></label>
+                        <div style="display: flex; gap: 8px;">
+                            <input type="text" id="chat-search-query" placeholder="Search prompts, decisions, topics (or * for latest)..." value="*">
+                            <button class="btn btn-secondary btn-small" type="button" onclick="searchChatsUI()">Search</button>
+                        </div>
+                    </div>
+                    <div id="chat-search-results" style="margin-top: 8px; max-height: 320px; overflow-y: auto;"></div>
+                </div>
+                </details>
+
+                <details class="settings-group" name="source-settings">
                 <summary>GitHub &amp; HuggingFace</summary>
                 <div class="settings-section-body">
 
@@ -3841,6 +3876,130 @@
             }
         }
 
+
+        async function loadChatStats() {
+            try {
+                const resp = await fetch(`${API_BASE}/api/chats/stats`);
+                if (!resp.ok) throw new Error('Failed to load chat stats');
+                const data = await resp.json();
+                const byApp = (data.by_source_app || []).map(
+                    r => `${r.source_app}: ${r.conversations} convs (${r.turns} turns, ${(r.compressed_bytes / 1024).toFixed(1)} KB)`
+                ).join(' | ');
+                setFieldValue(
+                    'chat-repo-stats',
+                    `Total: ${data.total_conversations || 0} conversations, ${data.total_turns || 0} turns | ` +
+                    `Compressed: ${((data.compressed_bytes || 0) / 1024).toFixed(1)} KB (ratio ${data.compression_ratio || 0}x) | ` +
+                    `CCF 0.3.0 linked: ${data.ccf_linked_count || 0}\n` +
+                    (byApp || 'No conversations indexed yet.')
+                );
+            } catch (e) {
+                setFieldValue('chat-repo-stats', `Error: ${e.message}`);
+            }
+        }
+
+        async function importChatExport() {
+            const paths = splitListField(document.getElementById('chat-import-paths')?.value || '');
+            const provider = document.getElementById('chat-import-provider')?.value || 'auto';
+            if (!paths.length) {
+                showAlert('Enter at least one export file or directory path', 'error');
+                return;
+            }
+            try {
+                const resp = await fetch(`${API_BASE}/api/chats/import`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ paths, provider })
+                });
+                const payload = await resp.json();
+                if (!resp.ok) throw new Error(payload.detail || 'Import failed');
+                showAlert(`Imported (${payload.provider}): +${payload.inserted_count} new, ${payload.updated_count} updated, ${payload.reused_count} reused`);
+                await loadChatStats();
+                await searchChatsUI();
+            } catch (e) {
+                showAlert(`Chat import failed: ${e.message}`, 'error');
+            }
+        }
+
+        async function scanAgentHarnesses() {
+            try {
+                const resp = await fetch(`${API_BASE}/api/chats/scan`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({})
+                });
+                const payload = await resp.json();
+                if (!resp.ok) throw new Error(payload.detail || 'Scan failed');
+                showAlert(`Scanned harnesses: +${payload.inserted_count} new, ${payload.files_reused_via_watermark} unchanged via watermark`);
+                await loadChatStats();
+                await searchChatsUI();
+            } catch (e) {
+                showAlert(`Harness scan failed: ${e.message}`, 'error');
+            }
+        }
+
+        async function curateChatUI(conversationId, status) {
+            try {
+                const resp = await fetch(`${API_BASE}/api/chats/curation`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ conversation_id: conversationId, curation_status: status })
+                });
+                if (!resp.ok) throw new Error('Failed to update curation status');
+                await searchChatsUI();
+                await loadChatStats();
+            } catch (e) {
+                showAlert(e.message, 'error');
+            }
+        }
+
+        async function promoteChatUI(conversationId, mode = 'note') {
+            try {
+                const resp = await fetch(`${API_BASE}/api/chats/promote`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ conversation_id: conversationId, mode })
+                });
+                const payload = await resp.json();
+                if (!resp.ok) throw new Error(payload.detail || 'Promotion failed');
+                showAlert(`Promoted to vault: ${payload.relative_vault_path}`);
+                await searchChatsUI();
+            } catch (e) {
+                showAlert(e.message, 'error');
+            }
+        }
+
+        async function searchChatsUI() {
+            const container = document.getElementById('chat-search-results');
+            if (!container) return;
+            const q = document.getElementById('chat-search-query')?.value || '*';
+            try {
+                const resp = await fetch(`${API_BASE}/api/chats/search?query=${encodeURIComponent(q)}&limit=15`);
+                const payload = await resp.json();
+                if (!resp.ok) throw new Error(payload.detail || 'Search failed');
+                const hits = payload.hits || [];
+                if (!hits.length) {
+                    container.innerHTML = '<div style="color: var(--text-secondary); font-size: 13px;">No matching conversations.</div>';
+                    return;
+                }
+                container.innerHTML = hits.map(h => `
+                    <div style="border: 1px solid var(--border-color, #333); border-radius: 6px; padding: 8px 10px; margin-bottom: 6px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                            <strong>[${escapeHtml(h.source_app)}] ${escapeHtml(h.title)}</strong>
+                            <span style="font-size: 12px; color: var(--text-secondary);">${escapeHtml(h.curation_status)} · ${h.turn_count || 0} turns</span>
+                        </div>
+                        <div style="font-size: 12px; color: var(--text-secondary); margin: 4px 0;">${escapeHtml((h.snippet || '').slice(0, 180))}</div>
+                        <div class="btn-group" style="margin-top: 4px;">
+                            <button class="btn btn-secondary btn-small" type="button" onclick="curateChatUI('${escapeHtml(h.conversation_id)}', 'starred')">Star</button>
+                            <button class="btn btn-secondary btn-small" type="button" onclick="curateChatUI('${escapeHtml(h.conversation_id)}', 'ignored')">Ignore</button>
+                            <button class="btn btn-primary btn-small" type="button" onclick="promoteChatUI('${escapeHtml(h.conversation_id)}', 'note')">Promote to Vault</button>
+                            <button class="btn btn-secondary btn-small" type="button" onclick="promoteChatUI('${escapeHtml(h.conversation_id)}', 'process')">Distill Process</button>
+                        </div>
+                    </div>
+                `).join('');
+            } catch (e) {
+                container.innerHTML = `<div style="color: var(--danger, #e55); font-size: 13px;">${escapeHtml(e.message)}</div>`;
+            }
+        }
         // Initialize
         checkConnection();
         loadConfig();

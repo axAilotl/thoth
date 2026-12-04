@@ -154,6 +154,52 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             }
         ),
     },
+    {
+        "name": "chat_search",
+        "description": "Search imported web chats (ChatGPT, Claude) and local coding-agent sessions.",
+        "inputSchema": _schema(
+            {
+                "query": {"type": "string", "default": "*"},
+                "source_apps": {"type": "array", "items": {"type": "string"}},
+                "source_category": {"type": "string"},
+                "workspace": {"type": "string"},
+                "role": {"type": "string", "enum": ["user", "assistant", "any"]},
+                "curation_statuses": {"type": "array", "items": {"type": "string"}},
+                "include_ignored": {"type": "boolean", "default": False},
+                "include_low_signal": {"type": "boolean", "default": False},
+                "include_quarantined": {"type": "boolean", "default": False},
+                "model": {"type": "string"},
+                "file_touched": {"type": "string"},
+                "time_after": {"type": "string"},
+                "time_before": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "default": 20},
+                "fields_mode": {"type": "string", "enum": ["minimal", "summary", "full"], "default": "summary"},
+            }
+        ),
+    },
+    {
+        "name": "chat_expand",
+        "description": "Expand conversational turns around a target turn_index with full session provenance.",
+        "inputSchema": _schema(
+            {
+                "conversation_id": {"type": "string"},
+                "turn_index": {"type": "integer", "minimum": 0, "default": 0},
+                "context_turns": {"type": "integer", "minimum": 0, "default": 3},
+            },
+            ["conversation_id"],
+        ),
+    },
+    {
+        "name": "chat_context",
+        "description": "Find parent/subagent lineage and workspace session clusters for a conversation.",
+        "inputSchema": _schema(
+            {
+                "conversation_id": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "default": 10},
+            },
+            ["conversation_id"],
+        ),
+    },
 )
 
 
@@ -173,6 +219,9 @@ class ThothMCPServer:
             "list_connectors": self._list_connectors,
             "list_connector_runs": self._list_connector_runs,
             "research_missing_papers": self._research_missing_papers,
+            "chat_search": self._chat_search,
+            "chat_expand": self._chat_expand,
+            "chat_context": self._chat_context,
         }
 
     def list_tools(self) -> dict[str, Any]:
@@ -323,6 +372,41 @@ class ThothMCPServer:
         return self.service.missing_papers(
             min_references=int(arguments.get("min_references") or 2),
             limit=int(arguments.get("limit") or 50),
+        )
+
+    def _chat_search(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        role = arguments.get("role")
+        if role == "any":
+            role = None
+        return self.service.search_conversations(
+            str(arguments.get("query") or "*"),
+            source_apps=arguments.get("source_apps"),
+            source_category=arguments.get("source_category"),
+            workspace=arguments.get("workspace"),
+            role=role,
+            curation_statuses=arguments.get("curation_statuses"),
+            include_ignored=bool(arguments.get("include_ignored", False)),
+            include_low_signal=bool(arguments.get("include_low_signal", False)),
+            include_quarantined=bool(arguments.get("include_quarantined", False)),
+            model=arguments.get("model"),
+            file_touched=arguments.get("file_touched"),
+            time_after=arguments.get("time_after"),
+            time_before=arguments.get("time_before"),
+            limit=int(arguments.get("limit") or 20),
+            fields_mode=str(arguments.get("fields_mode") or "summary"),
+        )
+
+    def _chat_expand(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        return self.service.expand_conversation(
+            str(arguments.get("conversation_id") or ""),
+            turn_index=int(arguments.get("turn_index") or 0),
+            context_turns=int(arguments.get("context_turns", 3)),
+        )
+
+    def _chat_context(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        return self.service.conversation_context(
+            str(arguments.get("conversation_id") or ""),
+            limit=int(arguments.get("limit") or 10),
         )
 
     def _error_response(

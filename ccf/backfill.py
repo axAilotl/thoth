@@ -83,6 +83,35 @@ def backfill(service, database_path, *, wiki_root=None):
                 if not path.is_absolute():
                     path = service.vault_root / path
                 process("files", row["path"], lambda path=path, row=row: service.record_file(path, artifact_type=row["type"]))
+        if "conversation_sessions" in tables:
+            for row in connection.execute("SELECT * FROM conversation_sessions ORDER BY conversation_id"):
+                decoded = _decoded(row)
+                process(
+                    "conversations",
+                    decoded["conversation_id"],
+                    lambda decoded=decoded: service.record_conversation(
+                        conversation_id=decoded["conversation_id"],
+                        native_id=decoded["native_id"],
+                        source_app=decoded["source_app"],
+                        source_category=decoded.get("source_category", "local_harness"),
+                        title=decoded.get("title", ""),
+                        model=decoded.get("model") or None,
+                        workspace=decoded.get("workspace") or None,
+                        git_branch=decoded.get("git_branch") or None,
+                        project_name=decoded.get("project_name") or None,
+                        started_at=decoded.get("started_at") or None,
+                        ended_at=decoded.get("ended_at") or None,
+                        turn_count=int(decoded.get("turn_count") or 0),
+                        user_turn_count=int(decoded.get("user_turn_count") or 0),
+                        assistant_turn_count=int(decoded.get("assistant_turn_count") or 0),
+                        archive_path=decoded.get("archive_path") or None,
+                        archive_sha256=decoded.get("archive_sha256") or None,
+                        curation_status=decoded.get("curation_status", "active"),
+                        quality_tier=decoded.get("quality_tier", "normal"),
+                        files_touched=decoded.get("files_touched") or (),
+                        tool_names=decoded.get("tool_names") or (),
+                    ),
+                )
     if wiki_root is not None and Path(wiki_root).is_dir():
         for path in sorted(Path(wiki_root).rglob("*.md")):
             def wiki(path=path):

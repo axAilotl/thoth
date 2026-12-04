@@ -1,43 +1,51 @@
-"""
-AI Export Parser - Scaffolding for Claude, ChatGPT, and AI session exports.
-"""
+"""AI Export Parser — wired to the unified ConversationStore & WebChatExportImporter."""
 
 from __future__ import annotations
 
-import logging
-import json
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Dict, List, Optional, Any
 from pathlib import Path
+from typing import Optional
 
-from core.metadata_db import MetadataDB, IngestionQueueEntry, get_metadata_db
-from core.artifacts.conversation import ConversationArtifact
-
-logger = logging.getLogger(__name__)
+from core.conversations import (
+    ConversationStore,
+    LocalAgentHarnessScanner,
+    WebChatExportImporter,
+)
+from core.metadata_db import MetadataDB, get_metadata_db
 
 
 class AIExportParser:
-    """Parser for AI conversation exports."""
+    """Parser for Claude, ChatGPT, and local AI editor/agent sessions."""
 
-    def __init__(self, db: Optional[MetadataDB] = None):
+    def __init__(
+        self,
+        db: Optional[MetadataDB] = None,
+        *,
+        store: Optional[ConversationStore] = None,
+    ) -> None:
         self.db = db or get_metadata_db()
+        self.store = store or ConversationStore(db_path=self.db.db_path)
+        self.importer = WebChatExportImporter(self.store)
 
-    def parse_claude_export(self, folder_path: str) -> int:
-        """Stub for parsing Claude export (JSON)."""
-        logger.info(f"Parsing Claude export: {folder_path} (scaffold)")
-        # In real implementation:
-        # 1. Open conversations.json
-        # 2. Extract messages, model, timestamps
-        # 3. Create ConversationArtifacts and add to ingestion queue
-        return 0
+    def parse_claude_export(self, folder_or_archive_path: str | Path) -> int:
+        """Import Anthropic Claude export (.zip, CLOD_manifest-*.json, or directory)."""
+        report = self.importer.import_paths(
+            [folder_or_archive_path], provider="claude_web"
+        )
+        return report.total_processed
 
-    def parse_chatgpt_export(self, folder_path: str) -> int:
-        """Stub for parsing ChatGPT export (conversations.json)."""
-        logger.info(f"Parsing ChatGPT export: {folder_path} (scaffold)")
-        return 0
+    def parse_chatgpt_export(self, folder_or_archive_path: str | Path) -> int:
+        """Import OpenAI ChatGPT export (.zip or conversations.json directory)."""
+        report = self.importer.import_paths(
+            [folder_or_archive_path], provider="chatgpt"
+        )
+        return report.total_processed
 
-    def parse_cursor_session(self, db_path: str) -> int:
-        """Stub for parsing Cursor/AI editor session databases."""
-        logger.info(f"Parsing Cursor session: {db_path} (scaffold)")
-        return 0
+    def parse_cursor_session(self, db_or_root_path: str | Path) -> int:
+        """Scan Cursor state.vscdb or root directory into the conversation store."""
+        target = Path(db_or_root_path).expanduser()
+        root = target.parent if target.is_file() else target
+        scanner = LocalAgentHarnessScanner(
+            self.store, harness_roots={"cursor": (root,)}
+        )
+        report = scanner.scan(harnesses=("cursor",))
+        return report.inserted_count + report.updated_count + report.reused_count

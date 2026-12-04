@@ -2981,6 +2981,187 @@ async def test_x_api_connection_endpoint():
         raise HTTPException(status_code=500, detail=detail)
 
 
+
+class ChatImportRequest(BaseModel):
+    paths: List[str]
+    provider: str = "auto"
+
+
+class ChatScanRequest(BaseModel):
+    harnesses: Optional[List[str]] = None
+    limit: Optional[int] = None
+    force: bool = False
+
+
+class ChatCurationRequest(BaseModel):
+    conversation_id: str
+    curation_status: str
+
+
+class ChatPromoteRequest(BaseModel):
+    conversation_id: str
+    mode: str = "note"
+    title: Optional[str] = None
+
+
+def _open_api_conversation_store(*, read_only: bool = False):
+    from core.conversations import ConversationStore
+
+    layout = build_path_layout(config)
+    db = get_metadata_db()
+    return ConversationStore(
+        config,
+        db_path=db.db_path,
+        layout=layout,
+        read_only=(read_only and db.db_path.exists()),
+    )
+
+
+@app.get("/api/chats/stats")
+async def get_chats_stats_endpoint():
+    """Return conversation repository stats, compression metrics, and harness discovery."""
+    from core.conversations import LocalAgentHarnessScanner
+
+    store = _open_api_conversation_store(read_only=True)
+    payload = store.stats()
+    payload["harnesses"] = LocalAgentHarnessScanner(store).discover_status()
+    return payload
+
+
+@app.get("/api/chats/search")
+async def search_chats_endpoint(
+    query: str = "*",
+    source: str = "",
+    category: Optional[str] = None,
+    workspace: Optional[str] = None,
+    role: Optional[str] = None,
+    status: str = "",
+    include_ignored: bool = False,
+    include_low_signal: bool = False,
+    model: Optional[str] = None,
+    file_touched: Optional[str] = None,
+    limit: int = 25,
+    fields: str = "summary",
+):
+    """Search indexed web chat exports and local agent sessions."""
+    store = _open_api_conversation_store(read_only=True)
+    apps = [a.strip() for a in source.split(",") if a.strip()]
+    statuses = [s.strip() for s in status.split(",") if s.strip()]
+    role_val = None if role in {None, "", "any"} else role
+    try:
+        return store.search(
+            query,
+            source_apps=apps,
+            source_category=category,
+            workspace=workspace,
+            role=role_val,
+            curation_statuses=statuses,
+            include_ignored=include_ignored,
+            include_low_signal=include_low_signal,
+            model=model,
+            file_touched=file_touched,
+            limit=limit,
+            fields_mode=fields,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/chats/prompts")
+async def get_chat_prompts_endpoint(limit: int = 25):
+    """Mine repeated user prompts and explicit prompt blocks from conversations."""
+    from core.conversations import mine_conversation_prompts
+
+    store = _open_api_conversation_store(read_only=True)
+    return mine_conversation_prompts(store, limit=limit)
+
+
+@app.get("/api/chats/expand")
+async def expand_chat_endpoint(
+    conversation_id: str,
+    turn_index: int = 0,
+    context_turns: int = 5,
+):
+    """Expand turns around turn_index for a conversation."""
+    store = _open_api_conversation_store(read_only=True)
+    try:
+        return store.expand_conversation(
+            conversation_id,
+            turn_index=turn_index,
+            context_turns=context_turns,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/chats/import")
+async def import_chats_endpoint(req: ChatImportRequest):
+    """Import ChatGPT or Anthropic Claude web export archive/manifest/directory."""
+    from core.conversations import ChatExportError, WebChatExportImporter
+
+    store = _open_api_conversation_store(read_only=False)
+    importer = WebChatExportImporter(store)
+    try:
+        report = await asyncio.to_thread(
+            importer.import_paths,
+            req.paths,
+            provider=req.provider,
+        )
+        return report.to_dict()
+    except (ChatExportError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/chats/scan")
+async def scan_local_harnesses_endpoint(req: ChatScanRequest):
+    """Incrementally scan on-device coding agent session directories."""
+    from core.conversations import LocalAgentHarnessScanner
+
+    store = _open_api_conversation_store(read_only=False)
+    scanner = LocalAgentHarnessScanner(store)
+    report = await asyncio.to_thread(
+        scanner.scan,
+        harnesses=req.harnesses,
+        limit_per_harness=req.limit,
+        force=req.force,
+    )
+    return report.to_dict()
+
+
+@app.post("/api/chats/curation")
+async def update_chat_curation_endpoint(req: ChatCurationRequest):
+    """Set curation status (active, starred, ignored, promoted) on a conversation."""
+    store = _open_api_conversation_store(read_only=False)
+    try:
+        return store.set_curation_status(req.conversation_id, req.curation_status)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/chats/promote")
+async def promote_chat_endpoint(req: ChatPromoteRequest):
+    """Promote/distill a conversation into knowledge_vault/ with CCF 0.3.0 derived_from link."""
+    from core.conversations import promote_conversation_to_vault
+
+    store = _open_api_conversation_store(read_only=False)
+    try:
+        result = await asyncio.to_thread(
+            promote_conversation_to_vault,
+            req.conversation_id,
+            mode=req.mode,
+            custom_title=req.title,
+            store=store,
+            runtime_config=config,
+            layout=store.layout,
+        )
+        return result.to_dict()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 @app.on_event("startup")
 async def startup_event():
     """Start background processor on startup"""

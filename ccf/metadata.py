@@ -86,6 +86,81 @@ class CcfMetadataService:
         return record_wiki(self, page_path=page_path, slug=slug, metadata=metadata,
                            source_paths=source_paths)
 
+
+    def record_conversation(
+        self,
+        *,
+        conversation_id: str,
+        native_id: str,
+        source_app: str,
+        source_category: str = 'local_harness',
+        title: str = '',
+        model: str | None = None,
+        workspace: str | None = None,
+        git_branch: str | None = None,
+        project_name: str | None = None,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+        turn_count: int = 0,
+        user_turn_count: int = 0,
+        assistant_turn_count: int = 0,
+        archive_path: str | Path | None = None,
+        archive_sha256: str | None = None,
+        curation_status: str = 'active',
+        quality_tier: str = 'normal',
+        files_touched=(),
+        tool_names=(),
+    ):
+        """Map an imported web conversation or local agent session to a CCF 0.3.0 conversation record."""
+        from .metadata_values import location
+        from core.conversations.models import to_ccf_timestamp
+        data = {
+            'conversation_id': str(conversation_id),
+            'source_app': str(source_app),
+            'source_category': str(source_category),
+            'turn_count': int(turn_count),
+            'user_turn_count': int(user_turn_count),
+            'assistant_turn_count': int(assistant_turn_count),
+            'curation_status': str(curation_status),
+            'quality_tier': str(quality_tier),
+        }
+        if model:
+            data['model'] = str(model)
+        if workspace:
+            data['workspace'] = str(workspace)
+        if git_branch:
+            data['git_branch'] = str(git_branch)
+        if project_name:
+            data['project_name'] = str(project_name)
+        if files_touched:
+            data['files_touched'] = [str(f) for f in list(files_touched)[:50]]
+        if tool_names:
+            data['tool_names'] = [str(t) for t in list(tool_names)[:50]]
+        fields = {
+            'type': 'conversation',
+            'title': str(title or native_id),
+            'by': 'app:thoth',
+            'data': portable(data),
+        }
+        norm_start = to_ccf_timestamp(started_at)
+        norm_end = to_ccf_timestamp(ended_at)
+        if norm_start:
+            fields['start'] = norm_start
+        if norm_end:
+            fields['end'] = norm_end
+        loc_uri = None
+        if archive_path and archive_sha256 and str(archive_sha256).startswith('sha256:'):
+            loc_uri = location(Path(archive_path), self.vault_root)
+            fields['loc'] = loc_uri
+            fields['hash'] = str(archive_sha256)
+        source = {
+            'app': str(source_app),
+            'device': self.store.device,
+            'native_id': str(native_id),
+        }
+        if loc_uri:
+            source['uri'] = loc_uri
+        return self.store.upsert(f'conv:{conversation_id}', 'record', fields, source=source)
     def reference(self, native_key, *, title, record_type='thoth.reference', loc=None):
         """Resolve a native reference even when its content has not been ingested."""
         found = self.store.find(native_key)
